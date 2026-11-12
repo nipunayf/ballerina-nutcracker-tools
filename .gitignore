@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.vscode-test-web/
+*.wasm
+wasm_exec.js
+*.vsix
+.hosting/
+.hosting-prototype/
+test-results/
+playwright-report/

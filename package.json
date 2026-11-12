@@ -1,0 +1,67 @@
+{
+  "name": "nutcracker",
+  "publisher": "ballerina",
+  "displayName": "Nutcracker",
+  "description": "Ballerina language support powered by the Go language server in a browser worker.",
+  "version": "0.0.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nipunayf/ballerina-nutcracker-tools.git"
+  },
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "browser": "./dist/web/extension.js",
+  "activationEvents": [
+    "onLanguage:ballerina"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "ballerina",
+        "aliases": [
+          "Ballerina"
+        ],
+        "extensions": [
+          ".bal"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "ballerina",
+        "scopeName": "source.ballerina",
+        "path": "./syntaxes/ballerina.tmLanguage"
+      }
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format:check": "prettier --check .",
+    "build:ls": "bash scripts/build-ls.sh",
+    "build": "node esbuild.js",
+    "test": "npm run build && vscode-test-web --quality=stable --browserType=chromium --extensionDevelopmentPath=. --extensionTestsPath=dist/web/test/suite/extensionTests.js test-data"
+  },
+  "dependencies": {
+    "vscode-languageclient": "9.0.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.1",
+    "@types/node": "^22.19.0",
+    "@types/vscode": "^1.100.0",
+    "@vscode/test-web": "0.0.81",
+    "esbuild": "^0.27.0",
+    "eslint": "^9.39.1",
+    "globals": "^16.5.0",
+    "prettier": "^3.6.2",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.46.4"
+  }
+}
