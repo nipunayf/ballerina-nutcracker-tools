@@ -1,0 +1,18 @@
+{
+  "name": "nutcracker-demo-workspace",
+  "publisher": "ballerina",
+  "version": "0.0.1",
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "browser": "./extension.js",
+  "activationEvents": [
+    "onFileSystem:nutcracker-demo"
+  ],
+  "capabilities": {
+    "virtualWorkspaces": true,
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  }
+}

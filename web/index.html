@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Nutcracker — VS Code Web</title>
+    <link rel="icon" href="favicon.ico" type="image/x-icon" />
+    <link
+      rel="stylesheet"
+      href="out/vs/workbench/workbench.web.main.internal.css"
+    />
+  </head>
+  <body aria-label=""></body>
+  <script>
+    globalThis._VSCODE_FILE_ROOT = new URL(
+      'out/',
+      window.location.href,
+    ).toString();
+  </script>
+  <script type="module" src="out/nls.messages.js"></script>
+  <script type="module" src="bootstrap.js"></script>
+</html>

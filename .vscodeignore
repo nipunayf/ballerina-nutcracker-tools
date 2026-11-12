@@ -1,0 +1,10 @@
+**
+!package.json
+!README.md
+!LICENSE
+!THIRD_PARTY_NOTICES.md
+!dist/web/extension.js
+!dist/web/worker.js
+!dist/ballerina-ls.wasm
+!language-configuration.json
+!syntaxes/ballerina.tmLanguage

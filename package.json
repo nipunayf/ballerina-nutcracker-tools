@@ -47,6 +47,10 @@
     "format:check": "prettier --check .",
     "build:ls": "bash scripts/build-ls.sh",
     "build": "node esbuild.js",
+    "package": "node scripts/package.mjs",
+    "launch": "node scripts/launch.mjs",
+    "test:hosting:unit": "node --test tests/hosting/unit.test.mjs",
+    "test:hosting": "playwright test --config playwright.config.mjs",
     "test": "npm run build && vscode-test-web --quality=stable --browserType=chromium --extensionDevelopmentPath=. --extensionTestsPath=dist/web/test/suite/extensionTests.js test-data"
   },
   "dependencies": {
@@ -54,14 +58,18 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.39.1",
+    "@playwright/test": "1.65.0",
     "@types/node": "^22.19.0",
     "@types/vscode": "^1.100.0",
     "@vscode/test-web": "0.0.81",
+    "@vscode/vsce": "3.7.1",
     "esbuild": "^0.27.0",
     "eslint": "^9.39.1",
     "globals": "^16.5.0",
     "prettier": "^3.6.2",
+    "tar": "7.5.23",
     "typescript": "^5.9.3",
-    "typescript-eslint": "^8.46.4"
+    "typescript-eslint": "^8.46.4",
+    "yauzl": "3.4.0"
   }
 }
