@@ -5,6 +5,8 @@
 !THIRD_PARTY_NOTICES.md
 !dist/web/extension.js
 !dist/web/worker.js
+!dist/web/runnerWorker.js
 !dist/ballerina-ls.wasm
+!dist/ballerina-runner.wasm
 !language-configuration.json
 !syntaxes/ballerina.tmLanguage

@@ -26,8 +26,8 @@ async function build() {
   });
   await esbuild.build({
     ...common,
-    entryPoints: ['src/web/worker.ts'],
-    outfile: 'dist/web/worker.js',
+    entryPoints: ['src/web/worker.ts', 'src/web/runnerWorker.ts'],
+    outdir: 'dist/web',
     banner: { js: fs.readFileSync('dist/wasm_exec.js', 'utf8') },
   });
 }

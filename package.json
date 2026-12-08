@@ -21,6 +21,32 @@
     "onLanguage:ballerina"
   ],
   "contributes": {
+    "commands": [
+      {
+        "command": "nutcracker.run",
+        "title": "Ballerina: Run",
+        "icon": "$(play)"
+      },
+      {
+        "command": "nutcracker.stop",
+        "title": "Ballerina: Stop",
+        "icon": "$(debug-stop)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "nutcracker.run",
+          "when": "resourceLangId == ballerina",
+          "group": "navigation"
+        },
+        {
+          "command": "nutcracker.stop",
+          "when": "resourceLangId == ballerina && nutcracker.running",
+          "group": "navigation"
+        }
+      ]
+    },
     "languages": [
       {
         "id": "ballerina",
@@ -49,7 +75,7 @@
     "build": "node esbuild.js",
     "package": "node scripts/package.mjs",
     "launch": "node scripts/launch.mjs",
-    "test:hosting:unit": "node --test tests/hosting/unit.test.mjs",
+    "test:hosting:unit": "node --test tests/hosting/unit.test.mjs tests/hosting/output-reset.test.mjs",
     "test:hosting": "playwright test --config playwright.config.mjs",
     "test": "npm run build && vscode-test-web --quality=stable --browserType=chromium --extensionDevelopmentPath=. --extensionTestsPath=dist/web/test/suite/extensionTests.js test-data"
   },

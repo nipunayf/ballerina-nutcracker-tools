@@ -1,9 +1,11 @@
 import { test, expect } from '@playwright/test';
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { getBase, launch, serveSite } from '../../scripts/launch.mjs';
 import { build } from 'esbuild';
+import { outputResetManifest } from '../../scripts/vscode-output-reset.mjs';
 
 const modifier = process.platform === 'darwin' ? 'Meta' : 'Control';
 const corrected =
@@ -21,10 +23,52 @@ async function command(page, title) {
   await expect(page.locator('.quick-input-widget')).toBeHidden();
 }
 async function replace(page, text) {
-  await page.locator('.monaco-editor .view-lines').first().click();
+  await page
+    .getByRole('main')
+    .locator('.monaco-editor .view-lines')
+    .first()
+    .click();
   await page.keyboard.press(`${modifier}+a`);
-  if (text) await page.keyboard.insertText(text);
-  else await page.keyboard.press('Backspace');
+  if (text) {
+    // Use the real paste action for whole-document replacements. Bulk insertText
+    // is treated as typing and can leave auto-closed pairs behind after edits.
+    await page.evaluate((value) => navigator.clipboard.writeText(value), text);
+    await page.keyboard.press(`${modifier}+v`);
+  } else await page.keyboard.press('Backspace');
+  // Clipboard paste is asynchronous. Do not race a following Save/Run against
+  // an edit that has not reached the document yet. These fixtures fit onscreen.
+  await expect
+    .poll(async () =>
+      (
+        await page
+          .getByRole('main')
+          .locator('.monaco-editor .view-line')
+          .allTextContents()
+      )
+        .join('')
+        .replace(/\s/g, ''),
+    )
+    .toBe(text.replace(/\s/g, ''));
+}
+async function readOutput(page) {
+  // Copy through the read-only Output editor, not an invented OutputChannel API.
+  const sentinel = 'waiting for Output copy';
+  await page.evaluate((text) => navigator.clipboard.writeText(text), sentinel);
+  // Focus the editor input, not the centre of its virtual (possibly huge) lines.
+  await page.locator('.output-view').getByRole('textbox').focus();
+  await page.keyboard.press(`${modifier}+a`);
+  await page.keyboard.press(`${modifier}+c`);
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .not.toBe(sentinel);
+  const text = await page.evaluate(() => navigator.clipboard.readText());
+  // Output is itself an editor. Restore the Ballerina target before Run again.
+  await page
+    .getByRole('main')
+    .locator('.monaco-editor .view-lines')
+    .first()
+    .click();
+  return text;
 }
 async function openMain(page) {
   await page.getByRole('treeitem', { name: /main.bal/ }).dblclick();
@@ -63,6 +107,7 @@ for (const basePath of ['/', '/vscode-web/']) {
       assets = new Map(),
       warnings = [];
     let injectingSaveFailure = false;
+    let rejectingTarget = false;
     let reloading = false;
     const shutdownWarning = (text) =>
       reloading &&
@@ -111,8 +156,14 @@ for (const basePath of ['/', '/vscode-web/']) {
       )
         warnings.push(text);
       else if (
+        rejectingTarget &&
+        text ===
+          'Ballerina Run: Error: Select a Ballerina file inside the single workspace.'
+      )
+        warnings.push(text);
+      else if (
         injectingSaveFailure &&
-        /Failed to save 'main.bal'|Workspace storage transaction (aborted|failed)/.test(
+        /Failed to save 'main.bal'|Workspace storage transaction (aborted|failed)|^Ballerina Run: Error: Save cancelled or failed: \/workspace\/main\.bal$/.test(
           text,
         )
       )
@@ -122,7 +173,7 @@ for (const basePath of ['/', '/vscode-web/']) {
     page.on('response', (response) => {
       const path = new URL(response.url()).pathname;
       if (
-        /ballerina-ls\.wasm$|nutcracker\/dist\/web\/(worker|extension)\.js$|nutcracker-demo-workspace\/extension\.js$/.test(
+        /ballerina-(ls|runner)\.wasm$|nutcracker\/dist\/web\/(worker|runnerWorker|extension)\.js$|nutcracker-demo-workspace\/extension\.js$/.test(
           path,
         )
       )
@@ -146,6 +197,48 @@ for (const basePath of ['/', '/vscode-web/']) {
         port: 0,
         basePath,
       });
+      const bundlePath = 'out/vs/workbench/workbench.web.main.internal.js';
+      const sourceBundle = await readFile(join(build, bundlePath));
+      const correctedBundle = await readFile(
+        join(stateDir, 'site', bundlePath),
+      );
+      const servedBundle = await page.request.get(
+        new URL(bundlePath, host.url).href,
+      );
+      expect(servedBundle.status()).toBe(200);
+      expect(await servedBundle.body()).toEqual(correctedBundle);
+      expect(correctedBundle.toString()).toContain(
+        'var __nutcrackerOutputReset=',
+      );
+      const manifestResponse = await page.request.get(
+        new URL(outputResetManifest, host.url).href,
+      );
+      expect(manifestResponse.status()).toBe(200);
+      const derivative = await manifestResponse.json();
+      expect(derivative.status).toBe('corrected');
+      expect(derivative.bundles[bundlePath]).toEqual({
+        inputSha256: createHash('sha256').update(sourceBundle).digest('hex'),
+        outputSha256: createHash('sha256')
+          .update(correctedBundle)
+          .digest('hex'),
+      });
+      expect(derivative.restriction).toContain('Local loopback testing only');
+      await testInfo.attach('host-derivative-provenance', {
+        body: JSON.stringify(derivative),
+        contentType: 'application/json',
+      });
+      expect(await readFile(join(build, bundlePath))).toEqual(sourceBundle);
+      await testInfo.attach('host-output-reset-fingerprints', {
+        body: JSON.stringify({
+          source: createHash('sha256').update(sourceBundle).digest('hex'),
+          served: createHash('sha256').update(correctedBundle).digest('hex'),
+          localOnly: true,
+        }),
+        contentType: 'application/json',
+      });
+      await page
+        .context()
+        .grantPermissions(['clipboard-read', 'clipboard-write']);
       await page.goto(host.url);
       await expect(
         page.getByRole('treeitem', { name: /main.bal/ }),
@@ -190,6 +283,169 @@ for (const basePath of ['/', '/vscode-web/']) {
         page.locator('.parameter-hints-widget.visible'),
       ).toContainText('println');
       await page.keyboard.press('Escape');
+      // Exercise the shipped Run controller and actual runner WASM, alongside the editor LS.
+      const output = page.locator('.output-view');
+      const stop = page
+        .getByRole('main')
+        .getByRole('button', { name: 'Ballerina: Stop', exact: true });
+      const outputLines = () => output.locator('.view-line').allTextContents();
+      let history = 'packaged running\npackaged second\n';
+      await replace(
+        page,
+        'import ballerina/io;\npublic function main() { io:println("packaged running"); io:fprintln(io:stderr, "packaged second"); while true {} }\n',
+      );
+      await command(page, 'Ballerina: Run');
+      await expect(output).toContainText('packaged second');
+      expect(await readOutput(page)).toBe(
+        'packaged running\npackaged second\n',
+      );
+      await expect(stop).toBeVisible();
+      await expect(page.locator('.tab.dirty')).toHaveCount(0);
+      await command(page, 'Ballerina: Run');
+      await expect(page.getByRole('dialog')).toContainText(
+        'Stop it and restart?',
+      );
+      await page
+        .getByRole('dialog')
+        .getByRole('button', { name: 'Cancel', exact: true })
+        .click();
+      expect(await readOutput(page)).toBe(
+        'packaged running\npackaged second\n',
+      );
+      await expect(stop).toBeVisible();
+      // Invalid targets must not cancel the active run or erase its output.
+      await page.getByRole('treeitem', { name: /Ballerina.toml/ }).dblclick();
+      rejectingTarget = true;
+      await command(page, 'Ballerina: Run');
+      await expect(
+        page
+          .locator('.notifications-toasts')
+          .getByText(
+            'Ballerina Run: Error: Select a Ballerina file inside the single workspace.',
+            { exact: true },
+          ),
+      ).toBeVisible();
+      expect(await readOutput(page)).toBe(history);
+      await command(page, 'Notifications: Clear All Notifications');
+      rejectingTarget = false;
+      await openMain(page);
+      await expect(stop).toBeVisible();
+      await replace(
+        page,
+        'import ballerina/io;\npublic function main() { io:println("replacement running"); io:fprintln(io:stderr, "replacement second"); while true {} }\n',
+      );
+      await command(page, 'Ballerina: Run');
+      await page
+        .getByRole('dialog')
+        .getByRole('button', { name: 'Restart', exact: true })
+        .click();
+      await expect(output).toContainText('replacement second');
+      history = 'replacement running\nreplacement second\n';
+      await expect.poll(() => readOutput(page)).toBe(history);
+      await expect(stop).toBeVisible();
+      await replace(
+        page,
+        'public function main() {\n int number = "wrong";\n number = number + 1;\n}\n',
+      );
+      await command(page, 'Problems: Focus on Problems View');
+      await expect(page.locator('.markers-panel')).toContainText(
+        'incompatible type',
+      );
+      await replace(page, corrected);
+      await expect(page.locator('.markers-panel')).not.toContainText(
+        'incompatible type',
+      );
+      await replace(page, '');
+      await command(page, 'Trigger Suggest');
+      await expect(
+        page
+          .locator('.suggest-widget.visible')
+          .getByText('function', { exact: true })
+          .first(),
+      ).toBeVisible();
+      await page.keyboard.press('Escape');
+      await command(page, 'Ballerina: Stop');
+      await command(page, 'Output: Focus on Output View');
+      await expect(stop).toHaveCount(0);
+      expect(await readOutput(page)).toBe(history);
+      await replace(
+        page,
+        'import ballerina/io;\npublic function main() { io:print("packaged "); io:fprint(io:stderr, "rerun\\n"); io:print("[stdout] [completed: done]\\n"); io:fprint(io:stderr, "[Output truncated] tail"); }\n',
+      );
+      await command(page, 'Ballerina: Run');
+      await expect(output).toContainText('[Output truncated] tail');
+      await expect(stop).toHaveCount(0);
+      history =
+        'packaged rerun\n[stdout] [completed: done]\n[Output truncated] tail';
+      await expect.poll(() => readOutput(page)).toBe(history);
+      await expect(
+        page.locator('.notifications-toasts').getByText(/Ballerina Run/),
+      ).toHaveCount(0);
+      await replace(page, 'public function main() {}\n');
+      await command(page, 'Ballerina: Run');
+      await expect(stop).toHaveCount(0);
+      await expect.poll(async () => (await outputLines()).join('')).toBe('');
+      await expect(
+        page.locator('.notifications-toasts').getByText(/Ballerina Run/),
+      ).toHaveCount(0);
+      // Known current-run text beyond 1 MiB, copied from the native model.
+      // Sequence numbers distinguish new text from duplicated snapshot replay.
+      const large = Array.from(
+        { length: 140 },
+        (_, n) => `${n}${'x'.repeat(8192)}\n`,
+      ).join('');
+      const largeSource = (letter) =>
+        `import ballerina/io;\npublic function main() { string text = "${letter}"; int n = 0; while n < 13 { text = text + text; n = n + 1; } n = 0; while n < 140 { io:print(n); io:println(text); n = n + 1; } }\n`;
+      await replace(page, largeSource('x'));
+      await command(page, 'Ballerina: Run');
+      history = large;
+      await expect.poll(() => readOutput(page)).toBe(history);
+      await expect(stop).toHaveCount(0);
+      expect(new TextEncoder().encode(history).length).toBeGreaterThan(
+        1024 * 1024,
+      );
+      await replace(page, largeSource('y'));
+      await command(page, 'Ballerina: Run');
+      history = large.replaceAll('x', 'y');
+      await expect.poll(() => readOutput(page)).toBe(history);
+      await expect(stop).toHaveCount(0);
+      await expect(
+        page.locator('.notifications-toasts').getByText(/Ballerina Run/),
+      ).toHaveCount(0);
+      // Sustained output is stoppable; native retention is not application-capped.
+      await replace(
+        page,
+        'import ballerina/io;\npublic function main() { string text = "x"; int n = 0; while n < 13 { text = text + text; n = n + 1; } while true { io:println(text); } }\n',
+      );
+      await command(page, 'Ballerina: Run');
+      await expect(stop).toBeVisible();
+      await expect
+        .poll(async () => (await readOutput(page)).length)
+        .toBeGreaterThan(history.length);
+      await command(page, 'Ballerina: Stop');
+      await expect(stop).toHaveCount(0);
+      // The native model loads asynchronously; Stop is not a persistence
+      // barrier. Its visible text remains raw program output, not a reset.
+      await expect
+        .poll(async () => {
+          const text = await readOutput(page);
+          return text.length > 0 && /^[x\n]+$/.test(text);
+        })
+        .toBe(true);
+      await replace(
+        page,
+        'import ballerina/io;\npublic function main() { io:print("pressure rerun"); }\n',
+      );
+      await command(page, 'Ballerina: Run');
+      await expect.poll(() => readOutput(page)).toBe('pressure rerun');
+      await expect(stop).toHaveCount(0);
+      // Repeating a completed run clears first, rather than replaying its text.
+      await command(page, 'Ballerina: Run');
+      await expect.poll(() => readOutput(page)).toBe('pressure rerun');
+      await expect(stop).toHaveCount(0);
+      await expect(
+        page.locator('.notifications-toasts').getByText(/Ballerina Run/),
+      ).toHaveCount(0);
       const saved = corrected + '// persisted through editor save\n';
       await replace(page, saved);
       await page.keyboard.press(`${modifier}+s`);
@@ -235,7 +491,14 @@ for (const basePath of ['/', '/vscode-web/']) {
       });
       injectingSaveFailure = true;
       await replace(page, corrected + '// must not persist\n');
-      await page.keyboard.press(`${modifier}+s`);
+      await command(page, 'Ballerina: Run');
+      await expect(
+        page
+          .locator('.notifications-toasts')
+          .getByText(/Ballerina Run:.*Save cancelled or failed/),
+      ).toBeVisible();
+      await expect.poll(async () => (await outputLines()).join('')).toBe('');
+      await expect(stop).toHaveCount(0);
       await expect(
         page.getByText(/Failed to save 'main.bal'/).first(),
       ).toBeVisible();
@@ -259,6 +522,16 @@ for (const basePath of ['/', '/vscode-web/']) {
         path.endsWith('/ballerina-ls.wasm'),
       );
       expect(wasm?.[1]).toEqual({ status: 200, type: 'application/wasm' });
+      const runnerWasm = [...assets].find(([path]) =>
+        path.endsWith('/ballerina-runner.wasm'),
+      );
+      expect(runnerWasm?.[1]).toEqual({
+        status: 200,
+        type: 'application/wasm',
+      });
+      expect(
+        [...assets.keys()].some((path) => path.endsWith('/runnerWorker.js')),
+      ).toBe(true);
       for (const [path, asset] of assets) {
         expect(path.startsWith(basePath)).toBe(true);
         expect(asset.status).toBe(200);

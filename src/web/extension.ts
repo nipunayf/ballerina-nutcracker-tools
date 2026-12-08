@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { LanguageClient } from 'vscode-languageclient/browser';
+import { registerRunner } from './runner';
 import {
   readWorkspaceFiles,
   uriConverters,
@@ -73,6 +74,7 @@ export async function startWorker(
 export async function activate(
   context: vscode.ExtensionContext,
 ): Promise<void> {
+  registerRunner(context);
   const folder = vscode.workspace.workspaceFolders?.[0];
   if (!folder) return;
   const converters = uriConverters(folder.uri);

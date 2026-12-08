@@ -23,6 +23,267 @@ import { test } from 'node:test';
 
 const root = new URL('../../', import.meta.url);
 
+// Host derivative verification is deliberately separate from VSIX runtime bytes.
+test('output correction requires the exact revision, archive and both bundle hashes', async () => {
+  const { outputResetPin, verifyOutputResetInputs } =
+    await import('../../scripts/vscode-output-reset.mjs');
+  const valid = {
+    pin: outputResetPin,
+    marker: { commit: outputResetPin.commit, sha256: outputResetPin.sha256 },
+    archiveSha256: outputResetPin.sha256,
+    bundleSha256: { ...outputResetPin.bundles },
+  };
+  assert.doesNotThrow(() => verifyOutputResetInputs(valid));
+  for (const invalid of [
+    ...['version', 'commit', 'sha256', 'url'].map((key) => ({
+      ...valid,
+      pin: { ...outputResetPin, [key]: 'unknown' },
+    })),
+    { ...valid, marker: { ...valid.marker, commit: 'unknown' } },
+    { ...valid, marker: { ...valid.marker, sha256: '0'.repeat(64) } },
+    { ...valid, archiveSha256: '0'.repeat(64) },
+    ...Object.keys(outputResetPin.bundles).map((path) => ({
+      ...valid,
+      bundleSha256: { ...valid.bundleSha256, [path]: '0'.repeat(64) },
+    })),
+  ])
+    assert.throws(() => verifyOutputResetInputs(invalid), /mismatch/i);
+});
+
+test('corrected output must match the independently verified pinned derivative hash', async () => {
+  const { expectedOutputResetSha256, verifyOutputResetOutput } =
+    await import('../../scripts/vscode-output-reset.mjs');
+  assert.equal(
+    expectedOutputResetSha256,
+    'a86493360918e7bc853da4bddbd0525058413efeef1ecdcf50e5ee3f2978b339',
+  );
+  for (const incorrect of [
+    '',
+    'unverified corrected bundle',
+    Buffer.from('altered😀'),
+  ]) {
+    assert.throws(
+      () => verifyOutputResetOutput(incorrect),
+      /output bundle checksum mismatch/i,
+    );
+  }
+});
+
+test('custom hosts remain explicitly unpatched and required official provenance fails closed', async (t) => {
+  const { applyOutputReset, outputResetManifest } =
+    await import('../../scripts/vscode-output-reset.mjs');
+  const { assembleSite } = await import('../../scripts/launch.mjs');
+  const dir = await temporary(t),
+    build = join(dir, 'base'),
+    vsix = join(dir, 'nutcracker.vsix'),
+    stateDir = join(dir, 'host');
+  await fakeBuild(build);
+  await writeFile(join(build, 'LICENSE'), 'original license');
+  await writeFile(vsix, zip(vsixEntries()));
+  const site = await assembleSite({ build, vsix, stateDir });
+  const provenance = JSON.parse(
+    await readFile(join(site, outputResetManifest)),
+  );
+  assert.equal(provenance.schemaVersion, 1);
+  assert.equal(provenance.status, 'unpatched-custom');
+  assert.equal(provenance.archive, null);
+  assert.equal(provenance.source, null);
+  for (const record of Object.values(provenance.bundles)) {
+    assert.equal(record.inputSha256, record.outputSha256);
+    assert.match(record.inputSha256, /^[a-f0-9]{64}$/);
+  }
+  assert.match(provenance.restriction, /local loopback/i);
+  assert.equal(
+    await readFile(join(site, 'LICENSE'), 'utf8'),
+    'original license',
+  );
+  assert.equal(
+    await readFile(
+      join(build, 'out/vs/workbench/workbench.web.main.internal.js'),
+      'utf8',
+    ),
+    'base',
+  );
+  await assert.rejects(stat(join(build, outputResetManifest)), {
+    code: 'ENOENT',
+  });
+  await writeFile(join(site, 'sentinel'), 'working');
+  await assert.rejects(
+    assembleSite({ build, vsix, stateDir, outputResetPolicy: 'required' }),
+    /provenance/i,
+  );
+  assert.equal(await readFile(join(site, 'sentinel'), 'utf8'), 'working');
+  assert.deepEqual(await readdir(stateDir), ['site']);
+  await assert.rejects(applyOutputReset({ build, stage: build }), /stage/i);
+});
+
+test('a claimed official host with altered archive or bundle cannot replace an old site', async (t) => {
+  const { assembleSite } = await import('../../scripts/launch.mjs');
+  const { outputResetPin, outputResetManifest } =
+    await import('../../scripts/vscode-output-reset.mjs');
+  const dir = await temporary(t),
+    cached = join(dir, 'cache'),
+    build = join(cached, 'extracted/vscode-web'),
+    vsix = join(dir, 'nutcracker.vsix'),
+    stateDir = join(dir, 'host');
+  await fakeBuild(build);
+  await writeFile(vsix, zip(vsixEntries()));
+  const custom = join(dir, 'custom');
+  await fakeBuild(custom);
+  const site = await assembleSite({ build: custom, vsix, stateDir });
+  await writeFile(join(site, 'sentinel'), 'working');
+  await writeFile(
+    join(cached, 'verified.json'),
+    JSON.stringify({
+      commit: outputResetPin.commit,
+      sha256: outputResetPin.sha256,
+    }),
+  );
+  await writeFile(join(cached, 'base.tar.gz'), 'altered archive');
+  await assert.rejects(assembleSite({ build, vsix, stateDir }), /mismatch/i);
+  assert.equal(await readFile(join(site, 'sentinel'), 'utf8'), 'working');
+  assert.equal(
+    await readFile(join(cached, 'base.tar.gz'), 'utf8'),
+    'altered archive',
+  );
+  assert.equal(
+    await readFile(
+      join(build, 'out/vs/workbench/workbench.web.main.internal.js'),
+      'utf8',
+    ),
+    'base',
+  );
+  await assert.rejects(stat(join(build, outputResetManifest)), {
+    code: 'ENOENT',
+  });
+  assert.deepEqual(await readdir(stateDir), ['site']);
+});
+
+test('unknown or missing official-cache provenance never falls back to a custom host', async (t) => {
+  const { assembleSite } = await import('../../scripts/launch.mjs');
+  const dir = await temporary(t),
+    cached = join(dir, 'cache'),
+    build = join(cached, 'extracted/vscode-web'),
+    vsix = join(dir, 'nutcracker.vsix'),
+    stateDir = join(dir, 'host');
+  await fakeBuild(build);
+  await writeFile(vsix, zip(vsixEntries()));
+  for (const marker of [
+    undefined,
+    { commit: 'unknown', sha256: '0'.repeat(64) },
+  ]) {
+    if (marker)
+      await writeFile(join(cached, 'verified.json'), JSON.stringify(marker));
+    await assert.rejects(
+      assembleSite({ build, vsix, stateDir }),
+      /provenance|mismatch/i,
+    );
+    assert.deepEqual(await readdir(stateDir), []);
+    assert.equal(
+      await readFile(
+        join(build, 'out/vs/workbench/workbench.web.main.internal.js'),
+        'utf8',
+      ),
+      'base',
+    );
+  }
+});
+
+test('staged bundle tampering is rejected before writing provenance or touching originals', async (t) => {
+  const { applyOutputReset, outputResetManifest } =
+    await import('../../scripts/vscode-output-reset.mjs');
+  const dir = await temporary(t),
+    build = join(dir, 'base'),
+    stage = join(dir, 'stage');
+  await fakeBuild(build);
+  await fakeBuild(stage);
+  const bundle = 'out/vs/workbench/workbench.web.main.internal.js';
+  await writeFile(join(stage, bundle), 'changed');
+  await assert.rejects(
+    applyOutputReset({ build, stage }),
+    /stage\/input bundle mismatch/,
+  );
+  assert.equal(await readFile(join(build, bundle), 'utf8'), 'base');
+  assert.equal(await readFile(join(stage, bundle), 'utf8'), 'changed');
+  await assert.rejects(stat(join(stage, outputResetManifest)), {
+    code: 'ENOENT',
+  });
+});
+
+test('missing and duplicated workbench anchors reject before any output can be accepted', async () => {
+  const { transformWorkbench } =
+    await import('../../scripts/vscode-output-reset-runtime.mjs');
+  const anchor = 'c=A.revive(t);return fe.as(SI.OutputChannels)';
+  for (const source of ['', anchor + anchor, anchor]) {
+    assert.throws(() => transformWorkbench(source), /anchor is not unique/);
+  }
+});
+
+test('available pinned official cache produces only a staged derivative with verifiable provenance', async (t) => {
+  const { outputResetPin, outputResetManifest } =
+    await import('../../scripts/vscode-output-reset.mjs');
+  const { assembleSite } = await import('../../scripts/launch.mjs');
+  const { transformWorkbench } =
+    await import('../../scripts/vscode-output-reset-runtime.mjs');
+  const { createHash } = await import('node:crypto');
+  const build = new URL(
+    `.hosting/cache/${outputResetPin.sha256}/extracted/vscode-web/`,
+    root,
+  );
+  try {
+    await stat(build);
+  } catch (error) {
+    if (error.code === 'ENOENT')
+      return t.skip('optional exact official cache is unavailable');
+    throw error;
+  }
+  const dir = await temporary(t),
+    vsix = join(dir, 'nutcracker.vsix');
+  await writeFile(vsix, zip(vsixEntries()));
+  const sourceBytes = new Map();
+  for (const path of Object.keys(outputResetPin.bundles)) {
+    sourceBytes.set(path, await readFile(new URL(path, build)));
+  }
+  const workbench = [...sourceBytes.keys()][0];
+  assert.throws(
+    () => transformWorkbench(sourceBytes.get(workbench).toString().repeat(2)),
+    /anchor/i,
+  );
+  const site = await assembleSite({
+    build: await realpath(build),
+    vsix,
+    stateDir: join(dir, 'host'),
+  });
+  const provenance = JSON.parse(
+    await readFile(join(site, outputResetManifest)),
+  );
+  assert.equal(provenance.status, 'corrected');
+  assert.equal(provenance.source.revision, outputResetPin.commit);
+  assert.equal(provenance.archive.sha256, outputResetPin.sha256);
+  assert.match(provenance.restriction, /do not publish or deploy/i);
+  for (const [path, before] of sourceBytes) {
+    const after = await readFile(join(site, path));
+    assert.deepEqual(await readFile(new URL(path, build)), before);
+    assert.equal(
+      provenance.bundles[path].inputSha256,
+      outputResetPin.bundles[path],
+    );
+    assert.equal(
+      provenance.bundles[path].outputSha256,
+      createHash('sha256').update(after).digest('hex'),
+    );
+    if (path === workbench) assert.notDeepEqual(after, before);
+    else assert.deepEqual(after, before);
+  }
+  assert.deepEqual(
+    await readFile(join(site, 'LICENSE')),
+    await readFile(new URL('LICENSE', build)),
+  );
+  await assert.rejects(stat(new URL(outputResetManifest, build)), {
+    code: 'ENOENT',
+  });
+});
+
 async function temporary(t) {
   const path = await realpath(
     await mkdtemp(join(tmpdir(), 'nutcracker-unit-')),
@@ -91,7 +352,9 @@ function tarball(entries) {
 const runtime = [
   'dist/web/extension.js',
   'dist/web/worker.js',
+  'dist/web/runnerWorker.js',
   'dist/ballerina-ls.wasm',
+  'dist/ballerina-runner.wasm',
   'language-configuration.json',
   'syntaxes/ballerina.tmLanguage',
 ];
@@ -209,6 +472,13 @@ test('VSIX validation rejects desktop-only and incomplete browser packages', asy
   await assert.rejects(inspectVSIX(file), /worker.js/);
   await writeFile(file, zip(vsixEntries({ browser: '../escape.js' })));
   await assert.rejects(inspectVSIX(file), /path|browser/i);
+  for (const asset of ['runnerWorker.js', 'ballerina-runner.wasm']) {
+    await writeFile(
+      file,
+      zip(vsixEntries().filter(([name]) => !name.endsWith(asset))),
+    );
+    await assert.rejects(inspectVSIX(file), /runner/);
+  }
   await writeFile(file, zip(vsixEntries()));
   assert.equal((await inspectVSIX(file)).manifest.name, 'nutcracker');
 });
@@ -314,6 +584,65 @@ test('staged assembly preserves sources and old sites; reinstall registers each 
       .length,
     0,
   );
+});
+
+test('final rename failure rolls back the old site and removes the disposable stage', async (t) => {
+  const { assembleSite } = await import('../../scripts/launch.mjs');
+  const dir = await temporary(t),
+    build = join(dir, 'base'),
+    vsix = join(dir, 'nutcracker.vsix'),
+    stateDir = join(dir, 'host');
+  await fakeBuild(build);
+  await writeFile(vsix, zip(vsixEntries()));
+  const site = await assembleSite({ build, vsix, stateDir });
+  await writeFile(join(site, 'sentinel'), 'working');
+  const original = fs.rename;
+  const fail = t.mock.method(fs, 'rename', async (from, to) => {
+    if (from.endsWith('/site') && from !== site && to === site)
+      throw Object.assign(new Error('injected final rename failure'), {
+        code: 'EIO',
+      });
+    return original(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      assembleSite({ build, vsix, stateDir }),
+      /injected final rename/,
+    );
+  } finally {
+    fail.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(await readFile(join(site, 'sentinel'), 'utf8'), 'working');
+  assert.deepEqual(await readdir(stateDir), ['site']);
+});
+
+test('insufficient disk space fails assembly without deleting unrelated artifacts', async (t) => {
+  const { assembleSite } = await import('../../scripts/launch.mjs');
+  const dir = await temporary(t),
+    build = join(dir, 'base'),
+    vsix = join(dir, 'nutcracker.vsix'),
+    stateDir = join(dir, 'host');
+  await fakeBuild(build);
+  await writeFile(vsix, zip(vsixEntries()));
+  await mkdir(stateDir);
+  await writeFile(join(stateDir, 'unrelated'), 'keep');
+  const fail = t.mock.method(fs, 'statfs', async () => ({
+    bavail: 0,
+    bsize: 4096,
+  }));
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(assembleSite({ build, vsix, stateDir }), {
+      code: 'ENOSPC',
+    });
+  } finally {
+    fail.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(await readFile(join(stateDir, 'unrelated'), 'utf8'), 'keep');
+  assert.deepEqual(await readdir(stateDir), ['unrelated']);
 });
 
 test('an incomplete VS Code worker build cannot replace the old site', async (t) => {

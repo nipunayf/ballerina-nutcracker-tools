@@ -9,6 +9,7 @@ import {
   rename,
   rm,
   stat,
+  statfs,
   writeFile,
 } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -27,12 +28,15 @@ import { parseArgs } from 'node:util';
 import { pipeline } from 'node:stream/promises';
 import * as tar from 'tar';
 import yauzl from 'yauzl';
+import { applyOutputReset } from './vscode-output-reset.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const runtimeFiles = [
   'dist/web/extension.js',
   'dist/web/worker.js',
+  'dist/web/runnerWorker.js',
   'dist/ballerina-ls.wasm',
+  'dist/ballerina-runner.wasm',
   'language-configuration.json',
   'syntaxes/ballerina.tmLanguage',
 ];
@@ -224,11 +228,14 @@ async function rejectTreeLinks(path) {
   const { readdir } = await import('node:fs/promises');
   const info = await lstat(path);
   if (info.isSymbolicLink()) throw new Error(`Unsafe source symlink: ${path}`);
-  if (info.isDirectory())
+  if (info.isDirectory()) {
+    let bytes = 0;
     for (const child of await readdir(path))
-      await rejectTreeLinks(join(path, child));
-  else if (!info.isFile())
-    throw new Error(`Unsafe source special file: ${path}`);
+      bytes += await rejectTreeLinks(join(path, child));
+    return bytes;
+  }
+  if (!info.isFile()) throw new Error(`Unsafe source special file: ${path}`);
+  return info.size;
 }
 
 const siteMarker = '.nutcracker-site.json';
@@ -238,6 +245,7 @@ export async function assembleSite({
   stateDir = join(root, '.hosting'),
   output = join(stateDir, 'site'),
   signal,
+  outputResetPolicy = 'auto',
 }) {
   build = await realpath(build);
   vsix = await realpath(vsix);
@@ -262,8 +270,23 @@ export async function assembleSite({
   }
   await validateBuild(build);
   const { entries } = await inspectVSIX(vsix);
-  await rejectTreeLinks(build);
+  const buildBytes = await rejectTreeLinks(build);
   await mkdir(stateDir, { recursive: true });
+  const disk = await statfs(stateDir);
+  const requiredBytes =
+    buildBytes +
+    [...entries.values()].reduce(
+      (total, bytes) => total + (bytes?.length ?? 0),
+      0,
+    ) +
+    1024 * 1024;
+  if (disk.bavail * disk.bsize < requiredBytes) {
+    const error = new Error(
+      'ENOSPC: insufficient free disk space for host assembly',
+    );
+    error.code = 'ENOSPC';
+    throw error;
+  }
   const stage = await mkdtemp(join(stateDir, 'stage-'));
   const stagedSite = join(stage, 'site');
   const backup = join(stage, 'previous');
@@ -324,6 +347,11 @@ export async function assembleSite({
       JSON.stringify({ owner: 'nutcracker' }),
     );
     await validateBuild(stagedSite);
+    await applyOutputReset({
+      build,
+      stage: stagedSite,
+      policy: outputResetPolicy,
+    });
     signal?.throwIfAborted();
     if (!(await absent(output))) {
       await rename(output, backup);
@@ -541,8 +569,9 @@ export async function launch({
       deferServing: true,
     });
     signal?.throwIfAborted();
+    const outputResetPolicy = build ? 'auto' : 'required';
     build ??= await getBase({ signal });
-    await assembleSite({ build, vsix, stateDir, signal });
+    await assembleSite({ build, vsix, stateDir, signal, outputResetPolicy });
     signal?.throwIfAborted();
     host.startServing();
     const closeServer = host.close;
